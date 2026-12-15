@@ -1,7 +1,28 @@
 import RPi.GPIO as GPIO
 import time
 
+def _busy_wait_us(us):
+    """
+    wait actively for a few microseconds (time.sleep() is far too coarse for this)
+    """
+    end = time.perf_counter() + us * 1e-6
+    while time.perf_counter() < end:
+        pass
+
 class WLGamepad:
+
+    # controller IDs: 0x41 digital mode, 0x73 / 0x79 analog modes
+    VALID_IDS = (0x41, 0x73, 0x79)
+    ANALOG_IDS = (0x73, 0x79)
+
+    # complete 9 byte configuration commands
+    _POLL = (0x01, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+    _ENTER_CONFIG = (0x01, 0x43, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00)
+    # analog mode, mode button locked
+    _SET_ANALOG = (0x01, 0x44, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00)
+    _EXIT_CONFIG = (0x01, 0x43, 0x00, 0x00, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A)
+
+
     # define name of buttons
     BUTTONS = [
         "Select", "L3", "R3", "Start",
@@ -10,9 +31,14 @@ class WLGamepad:
         "Triangle", "Circle", "Cross", "Square"
     ]
 
-    def __init__(self, ATT = 17, CLK = 18 , CMD = 27 , DATA = 22 ):
+    def __init__(self, ATT = 17, CLK = 18 , CMD = 27 , DATA = 22, *, clock_delay_us = 4, byte_delay_us = 16, att_delay_us = 20, retries = 2):
         """
         method to initilize controller with default pins
+       
+        :param int clock_delay_us: wait time per clock half period in microseconds
+        :param int byte_delay_us: pause between two bytes in microseconds
+        :param int att_delay_us: pause after pulling ATT low in microseconds
+        :param int retries: repeated reads if an answer is invalid
         """
         # set pins with the communication
         self.ATT = ATT
@@ -20,7 +46,17 @@ class WLGamepad:
         self.CMD = CMD
         self.DATA = DATA
 
-        # initilize pins
+        # timing of the communication
+        self.clock_delay_us = clock_delay_us
+        self.byte_delay_us = byte_delay_us
+        self.att_delay_us = att_delay_us
+        self.retries = retries
+
+        # number of discarded readings (statistics)
+        self.bad_reads = 0
+
+        # initilize pins; pins of a previous run that was not cleaned up are reused without warning
+        GPIO.setwarnings(False)
         GPIO.setmode(GPIO.BCM)
         GPIO.setup(self.ATT, GPIO.OUT, initial=1)
         GPIO.setup(self.CLK, GPIO.OUT, initial=1)
@@ -33,54 +69,54 @@ class WLGamepad:
         """
         value = 0
         for i in range(8):
-            GPIO.output(self.CMD, (data >> i) & 1)
+            GPIO.output(self.CMD, (self.DATA >> i) & 1)
             GPIO.output(self.CLK, 0)
-            if GPIO.input(self.DATA) == 1:
+            if self.clock_delay_us:
+                _busy_wait_us(self.clock_delay_us)
+            if GPIO.input(self.DATA):
                 value |= (1 << i)
             GPIO.output(self.CLK, 1)
+            if self.clock_delay_us:
+                _busy_wait_us(self.clock_delay_us)
+        if self.byte_delay_us:
+            _busy_wait_us(self.byte_delay_us)
         return value
     
-    def _enter_config_mode(self):
+    def _command(self, data):
         """
-        method to enter configuration mode of controller
-        """
-        GPIO.output(self.ATT, 0)
-        for b in [0x01, 0x43, 0x00, 0x01, 0x00]:
-            self._transfer(b)
-        GPIO.output(self.ATT, 1)
-        time.sleep(0.01)
-    
-    def _enable_analog(self):
-        """
-        method to enable analog keys (joysticks)
+        method to send one complete command and return the answer
         """
         GPIO.output(self.ATT, 0)
-        for b in [0x01, 0x44, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00]:
-            self._transfer(b)
+        if self.att_delay_us:
+            _busy_wait_us(self.att_delay_us)
+        answer = [self._transfer(b) for b in data]
         GPIO.output(self.ATT, 1)
-        time.sleep(0.01)
-    
-    def _exit_config_mode(self):
+        return answer
+
+    def _is_valid(self, raw):
         """
-        method to exit configuration mode of controller
+        method to check an answer: known controller ID and 0x5A as third byte
         """
-        GPIO.output(self.ATT, 0)
-        for b in [0x01, 0x43, 0x00, 0x00, 0x5A]:
-            self._transfer(b)
-        GPIO.output(self.ATT, 1)
-        time.sleep(0.05)
+        return raw[1] in self.VALID_IDS and raw[2] == 0x5A
 
     def read_controller(self):
         """
         method which returns all controller values
         """
+        raw = self._command(self._POLL)
+        for _ in range(self.retries):
+            if self._is_valid(raw):
+                break
+            self.bad_reads += 1
+            _busy_wait_us(50)
+            raw = self._command(self._POLL)
+        valid = self._is_valid(raw)
+        if not valid:
+            self.bad_reads += 1
+
         # setup reading of controller
-        GPIO.output(self.ATT, 0)
-        resp = [self._transfer(0x01), self._transfer(0x42), self._transfer(0x00)]
-        btn_low = self._transfer(0x00)
-        btn_high = self._transfer(0x00)
-        axes = [self._transfer(0x00) for _ in range(4)]
-        GPIO.output(self.ATT, 1)
+        btn_low, btn_high = raw[3], raw[4]
+        axes = raw[5:9]
 
         # read which buttons are pressed
         buttons = []
@@ -90,7 +126,7 @@ class WLGamepad:
                 buttons.append(self.BUTTONS[i])
 
         return {
-            "id": resp[1], # Controller ID
+            "id": raw[1], # Controller ID
             "buttons": buttons, # pressed buttons
             "sticks": {
                 "LX": axes[2],
@@ -98,13 +134,49 @@ class WLGamepad:
                 "RX": axes[0],
                 "RY": axes[1] # analog values 0-255 of joystick axes
             },
-            "raw": [f"{b:02X}" for b in resp + [btn_low, btn_high] + axes] # raw values
+            "raw": [f"{b:02X}" for b in raw] # raw values
         }
 
-    def setup_controller(self):
+    def setup_controller(self, attempts = 5):
         """
-        method to setup communication with controller
+        method to setup communication with controller and enable analog mode
+        returns True if the analog mode was confirmed by the controller
+
+        :param int attempts: number of attempts
         """
-        self._enter_config_mode()
-        self._enable_analog()
-        self._exit_config_mode()
+        for _ in range(attempts):
+            self._command(self._POLL)
+            time.sleep(0.002)
+            # enter configuration mode
+            self._command(self._ENTER_CONFIG)
+            time.sleep(0.002)
+            # set analog mode
+            self._command(self._SET_ANALOG)
+            time.sleep(0.002)
+            # exit configuration mode
+            self._command(self._EXIT_CONFIG)
+            time.sleep(0.002)
+            # check if the controller is in analog mode
+            raw = self._command(self._POLL)
+            if raw[1] in self.ANALOG_IDS and raw[2] == 0x5A:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def close(self):
+        """
+        method to cleanup communication with controller
+        """
+        GPIO.cleanup()
+
+    def __enter__(self):
+        """
+        method to use the controller in a with statement
+        """
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        """
+        method to cleanup communication with controller when leaving a with statement
+        """
+        self.close()

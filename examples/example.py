@@ -1,21 +1,21 @@
 from wlgamepad import WLGamepad
-import RPi.GPIO as GPIO
 import time
 
 # initilize controller
 controller = WLGamepad()
 
-# setup communication with controller
-controller.setup_controller()
+# setup communication with controller and enable analog mode
+if not controller.setup_controller():
+    print("Analog mode not confirmed, press the ANALOG/MODE button of the gamepad.")
 
 try:
     while True:
         # read pressed keys and coordinates from stick
         state = controller.read_controller()
         # print values
-        print(  f"Buttons: {state['buttons']} | \t\t"
-                f"Sticks: {state['sticks']} | ")
+        print(  f"ID: {state['id']:02X} valid: {state['valid']} | "
+                f"Buttons: {state['buttons']} | \t\t")
         time.sleep(0.1)
 except KeyboardInterrupt:
-    # cleanup communication
-    GPIO.cleanup()
+    # release the pins of the controller
+    controller.close()
