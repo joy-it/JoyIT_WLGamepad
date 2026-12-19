@@ -69,7 +69,7 @@ class WLGamepad:
         """
         value = 0
         for i in range(8):
-            GPIO.output(self.CMD, (self.DATA >> i) & 1)
+            GPIO.output(self.CMD, (data >> i) & 1)
             GPIO.output(self.CLK, 0)
             if self.clock_delay_us:
                 _busy_wait_us(self.clock_delay_us)
@@ -127,6 +127,7 @@ class WLGamepad:
 
         return {
             "id": raw[1], # Controller ID
+            "valid": valid, # False if the answer was disturbed
             "buttons": buttons, # pressed buttons
             "sticks": {
                 "LX": axes[2],
@@ -155,7 +156,7 @@ class WLGamepad:
             time.sleep(0.002)
             # exit configuration mode
             self._command(self._EXIT_CONFIG)
-            time.sleep(0.002)
+            time.sleep(0.01)
             # check if the controller is in analog mode
             raw = self._command(self._POLL)
             if raw[1] in self.ANALOG_IDS and raw[2] == 0x5A:
@@ -167,7 +168,7 @@ class WLGamepad:
         """
         method to cleanup communication with controller
         """
-        GPIO.cleanup()
+        GPIO.cleanup([self.ATT, self.CLK, self.CMD, self.DATA])
 
     def __enter__(self):
         """
