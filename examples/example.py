@@ -13,8 +13,9 @@ try:
         # read pressed keys and coordinates from stick
         state = controller.read_controller()
         # print values
-        print(  f"ID: {state['id']:02X} valid: {state['valid']} | "
-                f"Buttons: {state['buttons']} | \t\t")
+        if state['valid']:
+            print(  f"| Buttons: {state['buttons']} \t | \tSticks: LX: {state['sticks']['LX']}\t" 
+            f"LY:{state['sticks']['LY']} RX: {state['sticks']['RX']} RY:{state['sticks']['RY']}\t|")
         time.sleep(0.1)
 except KeyboardInterrupt:
     # release the pins of the controller
